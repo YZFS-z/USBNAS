@@ -872,7 +872,8 @@ public class HttpServer {
                 || p.equals("/_rename") || p.equals("/_move")
                 || p.equals("/_dirlist")
                 || p.equals("/_share/new") || p.equals("/_share/drop")
-                || p.equals("/_share/list") || p.equals("/_share/tree"))) {
+                || p.equals("/_share/list") || p.equals("/_share/tree")
+                || p.equals("/_upload/status") || p.equals("/_upload/chunk"))) {
             return true;
         }
         // 曲库清单与 /_dirlist 同性质：只吐文件路径，不吐内容。
@@ -1507,6 +1508,15 @@ public class HttpServer {
         // 文件操作
         if (path.equals("/upload") && "POST".equals(req.method)) {
             handleUpload(req, in, out);
+            return;
+        }
+        if (path.equals("/_upload/status")) {
+            handleUploadStatus(req, out);
+            return;
+        }
+        // 网页分块上传用简单 POST（无预检），参数全走 query，body 是裸字节。
+        if (path.equals("/_upload/chunk") && "POST".equals(req.method)) {
+            handleUploadChunk(req, in, out);
             return;
         }
 
@@ -5256,8 +5266,54 @@ public class HttpServer {
             //noinspection ResultOfMethodCallIgnored
             target.getParentFile().mkdirs();
         }
+
+        // ---- 断点续传：Content-Range: bytes start-end/total ----
+        // 没有这个头就是覆盖式上传（老行为，WebDAV 客户端都走这条）。
+        // 有这个头时：start 必须等于目标文件当前长度，否则回 409 让客户端对齐；
+        // 追加写完后，若还没到 total 就回 308 Resume Incomplete。
+        String cr = req.headers.get("content-range");
+        long start = 0, end = -1, total = -1;
+        boolean resume = false;
+        if (cr != null && cr.toLowerCase(Locale.ROOT).startsWith("bytes ")) {
+            String spec = cr.substring(6).trim();       // "0-499/500" 或 "*/500"
+            int slash = spec.lastIndexOf('/');
+            if (slash < 0) { sendError(out, 400, "Content-Range 格式错误"); return; }
+            String left = spec.substring(0, slash).trim();
+            String right = spec.substring(slash + 1).trim();
+            if ("*".equals(left)) {
+                // 查询式：bytes */total —— 只回当前偏移，不读 body
+                long t = "*".equals(right) ? -1 : Long.parseLong(right);
+                long have = target.isFile() ? target.length() : 0;
+                sendResumeStatus(out, have, t, true);
+                return;
+            }
+            int dash = left.indexOf('-');
+            if (dash < 0) { sendError(out, 400, "Content-Range 格式错误"); return; }
+            try {
+                start = Long.parseLong(left.substring(0, dash).trim());
+                end = Long.parseLong(left.substring(dash + 1).trim());
+                total = Long.parseLong(right);
+            } catch (NumberFormatException e) {
+                sendError(out, 400, "Content-Range 非法"); return;
+            }
+            if (start < 0 || end < start || total <= end) {
+                sendError(out, 416, "Content-Range 越界"); return;
+            }
+            len = end - start + 1;   // 本块字节数以 Range 为准，不信 Content-Length
+            resume = true;
+        }
+
+        // 续传偏移必须严丝合缝：目标文件长度 == start，否则客户端手里的块接不上
+        if (resume) {
+            long have = target.isFile() ? target.length() : 0;
+            if (have != start) {
+                sendResumeStatus(out, have, total, false);
+                return;
+            }
+        }
+
         long written = 0;
-        try (FileOutputStreamSafe fos = new FileOutputStreamSafe(target)) {
+        try (FileOutputStreamSafe fos = new FileOutputStreamSafe(target, resume && start > 0)) {
             byte[] buf = new byte[CHUNK];
             long left = len < 0 ? Long.MAX_VALUE : len;
             while (left > 0) {
@@ -5274,11 +5330,108 @@ public class HttpServer {
             sendError(out, 500, "写入不完整: " + written + "/" + len);
             return;
         }
+        if (resume && total > 0 && target.length() < total) {
+            // 后面还有块：200 + Range 告诉客户端接着从哪发。
+            // 这里不打日志：1MB 一块，大文件一秒能来好几块，逐块 log 会刷屏。
+            // 完成时的那条 log("PUT ...") 已经足够。
+            sendResumeStatus(out, target.length(), total, true);
+            return;
+        }
         out.write(("HTTP/1.1 201 Created\r\nServer: " + cfg.title
                 + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .getBytes(StandardCharsets.UTF_8));
         out.flush();
-        log("PUT " + target.getName() + " (" + human(written) + ")");
+        log("PUT " + target.getName() + " (" + human(target.length()) + ")");
+    }
+
+    /**
+     * 网页分块上传的简单请求端点：POST /_upload/chunk?f=&start=&size=
+     *
+     * <p>手机 WebView / Via 对带自定义头 Content-Range 的 PUT 会直接断连：
+     * XHR readyState=4 但 status=0（onerror，不是 onload），且稳定卡在第一块；
+     * 同一页面里的 GET 却正常。改用「简单请求」——方法 POST、参数全放 query、
+     * body 是裸字节、无任何自定义头——历史证明浏览器这条路是稳的。
+     * 这里把 query 合成 Content-Range 后复用 handlePut，写入行为与 WebDAV 完全一致。
+     */
+    private void handleUploadChunk(Request req, InputStream in, OutputStream out) throws IOException {
+        String f = req.param("f");
+        String ss = req.param("start");
+        String ts = req.param("size");
+        if (f == null || f.isEmpty() || ss == null || ts == null) {
+            sendError(out, 400, "缺少 f/start/size");
+            return;
+        }
+        long start, total;
+        try {
+            start = Long.parseLong(ss);
+            total = Long.parseLong(ts);
+        } catch (NumberFormatException e) {
+            sendError(out, 400, "start/size 非法");
+            return;
+        }
+        long len = req.contentLength();
+        if (start < 0 || total <= 0 || len <= 0 || start + len > total) {
+            sendError(out, 400, "chunk 越界 start=" + start + " len=" + len + " total=" + total);
+            return;
+        }
+        req.path = f;   // handlePut 用 req.path 解析目标文件
+        req.headers.put("content-range",
+                "bytes " + start + "-" + (start + len - 1) + "/" + total);
+        handlePut(req, in, out);
+    }
+
+    /**
+     * 回「已收到 offset」给续传客户端。
+     * @param incomplete true 用 308（还有后续 / 查询），false 用 409（偏移不匹配）
+     */
+    private void sendResumeStatus(OutputStream out, long have, long total, boolean incomplete)
+            throws IOException {
+        StringBuilder h = new StringBuilder();
+        // 用 200 而非 308/204：308 是 3xx 重定向，XHR 自动跟随且无 Location 头 → onerror；
+        // 204 No Content 按 RFC 禁止带 Content-Length，严格 WebView 判协议错误同样 onerror。
+        // 200 + Content-Length: 0 完全合规，onload 能正常拿到 status。
+        h.append("HTTP/1.1 ").append(incomplete ? "200 OK" : "409 Conflict").append("\r\n");
+        h.append("Server: ").append(cfg.title).append("\r\n");
+        h.append("Range: bytes=0-").append(Math.max(0, have - 1)).append("\r\n");
+        if (total > 0) {
+            h.append("Content-Range: bytes ").append(have).append('-').append(total - 1)
+             .append('/').append(total).append("\r\n");
+        } else {
+            h.append("Content-Range: bytes */").append(Math.max(total, 0)).append("\r\n");
+        }
+        h.append("Accept-Ranges: bytes\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        out.write(h.toString().getBytes(StandardCharsets.UTF_8));
+        out.flush();
+    }
+
+    /**
+     * 查询上传断点：GET /_upload/status?f=&size=
+     * 回 {"ok":true,"file":...,"size":total,"uploaded":have,"complete":bool,"canResume":bool}。
+     * 这是给三端客户端用的简单入口 —— 不用解析 308 头，先问一次就知道从哪续。
+     */
+    private void handleUploadStatus(Request req, OutputStream out) throws IOException {
+        String f = req.param("f");
+        if (f == null || f.isEmpty()) {
+            sendJson(out, "{\"ok\":false,\"error\":\"缺少 f\"}");
+            return;
+        }
+        File target = resolveForWrite(f);
+        if (target == null) { sendJson(out, "{\"ok\":false,\"error\":\"路径不合法\"}"); return; }
+        if (!canWrite(req, target)) {
+            sendJson(out, "{\"ok\":false,\"error\":\"没有写权限\"}");
+            return;
+        }
+        long size = -1;
+        String ss = req.param("size");
+        if (ss != null) {
+            try { size = Long.parseLong(ss); } catch (NumberFormatException ignored) { }
+        }
+        long have = target.isFile() ? target.length() : 0;
+        boolean complete = size > 0 && have >= size;
+        boolean canResume = target.isFile() && have > 0 && !complete;
+        sendJson(out, "{\"ok\":true,\"file\":\"" + jsonEsc(target.getName())
+                + "\",\"size\":" + size + ",\"uploaded\":" + have
+                + ",\"complete\":" + complete + ",\"canResume\":" + canResume + "}");
     }
 
     /**
@@ -7629,6 +7782,8 @@ public class HttpServer {
             sb.append("<input type='file' name='file' id='uplfile' multiple>");
             sb.append("<button type='submit' class='uplbtn' id='uplbtn'>⬆ 选择文件</button>");
             sb.append("</form>\n");
+            sb.append("<button type='button' class='uplbtn uplctl' id='uplpause' disabled>⏸ 暂停</button>");
+            sb.append("<button type='button' class='uplbtn uplctl danger' id='uplcancel' disabled>✕ 取消</button>");
             sb.append("<span class='uplhint' id='uplhint'>可以多选，支持拖拽文件到页面</span>");
             sb.append("<div class='uplprog' id='uplprog'><i id='uplbar'></i></div>\n");
             sb.append("</div>\n");
@@ -8923,6 +9078,12 @@ public class HttpServer {
                     + "body.light .themebtn{background:#f0f2f5;color:#57606a;"
                     + "border-color:#d3dae3}"
                     + "body.light .delf,body.light .delone{color:#c0392b}"
+                    // 上传暂停/取消按钮：日间用次按钮灰底、取消用淡红，跟 .rowact/.errbar 一套
+                    + "body.light .uplctl{background:#f0f2f5;color:#1b1f26;border-color:#d3dae3}"
+                    + "body.light .uplctl:hover:not(:disabled){background:#e8ecf1}"
+                    + "body.light .uplctl.danger{background:#fde8ea;color:#c0392b;border-color:#e8a0a0}"
+                    + "body.light .uplctl.danger:hover:not(:disabled){background:#f9dcdf}"
+                    + "body.light .uplctl:disabled{background:#f0f2f5;color:#9aa4b2}"
                     // ---- SVG 图标的日间配色 ----
                     // 深色那套是 #8b96a5 类型 / #8ec5ff 动作 / #5aa9ff 强调，
                     // 放到 #f2f4f7 底上会糊成一片浅灰看不见，日间必须加深。
@@ -9068,6 +9229,12 @@ public class HttpServer {
                     + "border-color:#3a3a3a;font-weight:600}"
                     + "body.ink .themebtn.ink.on:hover{background:#232323;color:#f2f2f2}"
                     + "body.ink .delf,body.ink .delone{color:#232323}"
+                    // 上传暂停/取消按钮：墨屏纯灰阶，取消也去色，只靠灰度差区分
+                    + "body.ink .uplctl{background:#d6d6d6;color:#3a3a3a;border-color:#c6c6c6}"
+                    + "body.ink .uplctl:hover:not(:disabled){background:#cccccc}"
+                    + "body.ink .uplctl.danger{background:#cfcfcf;color:#232323;border-color:#969696}"
+                    + "body.ink .uplctl.danger:hover:not(:disabled){background:#c4c4c4}"
+                    + "body.ink .uplctl:disabled{background:#d6d6d6;color:#8a8a8a}"
                     // ---- SVG 图标的水墨配色 ----
                     // 全部换成纯灰：墨水屏只有 16 级灰，任何带色相的像素都要靠
                     // dither 抖出来，残影和噪点都难看。这里只留明度差，不留色。
@@ -9329,6 +9496,10 @@ public class HttpServer {
                     + "background:#2f80ed;color:#fff;font-size:13.5px;font-weight:600}"
                     + ".uplbtn:hover:not(:disabled){background:#3d8cf5}"
                     + ".uplbtn:disabled{background:#25344a;color:#66799a;cursor:default}"
+                    + ".uplctl{padding:9px 14px;background:#24303d;color:#c8d3e0;display:none}"
+                    + ".uplctl:hover:not(:disabled){background:#314155}"
+                    + ".uplctl.danger{background:#3a2228;color:#ff9aa4}"
+                    + ".uplctl.danger:hover:not(:disabled){background:#4d2a32}"
                     + ".uplhint{color:#7d8590;font-size:12.5px;flex:1;min-width:120px}"
                     // 原生 file input 藏起来，只留「⬆ 选择文件」这一个按钮当入口；
                     // display:none 在某些浏览器上 click() 不生效，用绝对定位挪出视口。
@@ -10513,7 +10684,46 @@ public class HttpServer {
                     + "var hint=document.getElementById('uplhint');\n"
                     + "var prog=document.getElementById('uplprog');\n"
                     + "var bar=document.getElementById('uplbar');\n"
-                    + "var busy=false;\n"
+                    + "var pauseBtn=document.getElementById('uplpause');\n"
+                    + "var cancelBtn=document.getElementById('uplcancel');\n"
+                    + "var busy=false,paused=false,cancelled=false,curXhr=null,curF=null,curPath=null,retryTimer=null,resumeFn=null;\n"
+                    // 暂停/取消：暂停只中断当前块，已传部分靠服务端 status 断点续传。
+                    + "function setCtl(on){\n"
+                    + "  if(pauseBtn){pauseBtn.disabled=!on;pauseBtn.style.display=on?'inline-flex':'none'}\n"
+                    + "  if(cancelBtn){cancelBtn.disabled=!on;cancelBtn.style.display=on?'inline-flex':'none'}\n"
+                    + "}\n"
+                    + "function fail(m){\n"
+                    + "  busy=false;paused=false;cancelled=false;\n"
+                    + "  clearTimeout(retryTimer);\n"
+                    + "  if(pauseBtn)pauseBtn.textContent='⏸ 暂停';\n"
+                    + "  setCtl(false);\n"
+                    + "  if(btn)btn.disabled=false;\n"
+                    + "  if(hint)hint.textContent=m;\n"
+                    + "  if(prog)prog.classList.remove('on');\n"
+                    + "  if(bar)bar.style.width='0';\n"
+                    + "  curXhr=null;\n"
+                    + "}\n"
+                    + "if(pauseBtn)pauseBtn.onclick=function(){\n"
+                    + "  if(!busy)return;\n"
+                    + "  if(!paused){\n"
+                    + "    paused=true;\n"
+                    + "    clearTimeout(retryTimer);\n"
+                    + "    if(curXhr){var _x=curXhr;curXhr=null;_x.onload=_x.onerror=_x.ontimeout=null;try{_x.abort()}catch(e){}}\n"
+                    + "    if(pauseBtn)pauseBtn.textContent='▶ 继续';\n"
+                    + "    if(hint)hint.textContent='已暂停，点「继续」从断点续传';\n"
+                    + "  }else{\n"
+                    + "    paused=false;\n"
+                    + "    if(pauseBtn)pauseBtn.textContent='⏸ 暂停';\n"
+                    + "    if(resumeFn)resumeFn();\n"
+                    + "  }\n"
+                    + "};\n"
+                    + "if(cancelBtn)cancelBtn.onclick=function(){\n"
+                    + "  if(!busy)return;\n"
+                    + "  cancelled=true;\n"
+                    + "  clearTimeout(retryTimer);\n"
+                    + "  if(curXhr){var _x=curXhr;curXhr=null;_x.onload=_x.onerror=_x.ontimeout=null;try{_x.abort()}catch(e){}}\n"
+                    + "  fail('已取消上传（已传部分保留，可再次点击续传）');\n"
+                    + "};\n"
                     + "function fb(n){\n"
                     + "  n=Number(n)||0;\n"
                     + "  if(n<1024)return n+' B';\n"
@@ -10565,41 +10775,96 @@ public class HttpServer {
                     + "function submit(){\n"
                     + "  if(busy)return;\n"
                     + "  if(!inp.files.length){if(hint)hint.textContent='还没选文件';return}\n"
-                    // btn 可能因为页面结构变化而不存在，做空值保护，
-                    // 否则一个小改动就能让整个上传脚本静默失效
-                    + "  busy=true;\n"
+                    + "  busy=true;paused=false;cancelled=false;\n"
+                    + "  var fi=0,retries=0;\n"
+                    + "  resumeFn=function(){if(curF)check(curF,curPath)};\n"
                     + "  if(btn)btn.disabled=true;\n"
+                    + "  setCtl(true);\n"
                     + "  if(prog)prog.classList.add('on');\n"
-                    + "  var fd=new FormData(form);\n"
-                    + "  var xhr=new XMLHttpRequest();\n"
-                    + "  xhr.open('POST','/upload',true);\n"
-                    + "  xhr.upload.onprogress=function(ev){\n"
-                    + "    if(!ev.lengthComputable)return;\n"
-                    + "    var p=ev.loaded*100/ev.total;\n"
-                    + "    if(bar)bar.style.width=p+'%';\n"
-                    + "    if(hint)hint.textContent='上传中 '+p.toFixed(0)+'%  '+fb(ev.loaded)+' / '+fb(ev.total);\n"
-                    + "  };\n"
-                    + "  xhr.onload=function(){\n"
-                    + "    busy=false;\n"
-                    + "    if(btn)btn.disabled=false;\n"
-                    + "    if(bar)bar.style.width='100%';\n"
-                    + "    if(xhr.status>=200&&xhr.status<400){\n"
+                    + "  var files=Array.prototype.slice.call(inp.files);\n"
+                    + "  var dirEl=form.querySelector('[name=dir]');\n"
+                    + "  var dir=dirEl?dirEl.value.replace(/\\/+$/,''):'';\n"
+                    + "  var CHUNK=1*1024*1024,MAX_RETRY=10;\n"
+                    + "  function onFail(f,path,why){\n"
+                    + "    if(cancelled||paused)return;\n"
+                    + "    retries++;\n"
+                    + "    if(retries>MAX_RETRY){fail('上传失败(重试'+MAX_RETRY+'次): '+why+'；可再次点击续传');return}\n"
+                    + "    if(hint)hint.textContent='重试'+retries+'/'+MAX_RETRY+' '+why+'…';\n"
+                    + "    var wait=Math.min(8000,400*Math.pow(1.7,retries))+Math.floor(Math.random()*300);\n"
+                    + "    if(hint)hint.textContent='网络不稳，'+Math.round(wait/1000)+'s后自动重连…';\n"
+                    + "    retryTimer=setTimeout(function(){check(f,path)},wait);\n"
+                    + "  }\n"
+                    + "  function check(f,path){\n"
+                    + "    if(cancelled||paused)return;\n"
+                    + "    curF=f;curPath=path;\n"
+                    + "    var q=new XMLHttpRequest();\n"
+                    + "    curXhr=q;\n"
+                    + "    q.open('GET','/_upload/status?f='+encodeURIComponent(path)+'&size='+f.size,true);\n"
+                    + "    q.onload=function(){\n"
+                    + "      curXhr=null;\n"
+                    + "      if(cancelled||paused)return;\n"
+                    + "      var have=0,done=false;\n"
+                    + "      try{var j=JSON.parse(q.responseText);if(j.ok){have=j.uploaded||0;done=!!j.complete}}catch(e){}\n"
+                    + "      if(done){retries=0;fi++;nextFile();return}\n"
+                    + "      putRange(f,path,have);\n"
+                    + "    };\n"
+                    + "    q.onerror=function(){curXhr=null;onFail(f,path,'查询失败 rs='+q.readyState+' st='+q.status)};\n"
+                    + "    q.timeout=15000;\n"
+                    + "    q.ontimeout=function(){curXhr=null;onFail(f,path,'查询超时')};\n"
+                    + "    q.send();\n"
+                    + "  }\n"
+                    + "  function nextFile(){\n"
+                    + "    if(cancelled||paused)return;\n"
+                    + "    if(fi>=files.length){\n"
+                    + "      busy=false;\n"
+                    + "      if(btn)btn.disabled=false;\n"
+                    + "      setCtl(false);\n"
+                    + "      if(bar)bar.style.width='100%';\n"
                     + "      if(hint)hint.textContent='完成，正在刷新…';\n"
-                    + "      setTimeout(function(){location.reload()},350);\n"
-                    + "    }else{\n"
-                    + "      if(hint)hint.textContent='上传失败（HTTP '+xhr.status+'）';\n"
-                    + "      if(prog)prog.classList.remove('on');\n"
-                    + "      if(bar)bar.style.width='0';\n"
+                    + "      setTimeout(function(){location.reload()},400);\n"
+                    + "      return;\n"
                     + "    }\n"
-                    + "  };\n"
-                    + "  xhr.onerror=function(){\n"
-                    + "    busy=false;\n"
-                    + "    if(btn)btn.disabled=false;\n"
-                    + "    if(hint)hint.textContent='网络中断，上传失败';\n"
-                    + "    if(prog)prog.classList.remove('on');\n"
-                    + "    if(bar)bar.style.width='0';\n"
-                    + "  };\n"
-                    + "  xhr.send(fd);\n"
+                    + "    var f=files[fi];\n"
+                    + "    check(f,dir+'/'+f.name);\n"
+                    + "  }\n"
+                    + "  function putRange(f,path,start){\n"
+                    + "    if(cancelled||paused)return;\n"
+                    + "    if(start>=f.size){retries=0;fi++;nextFile();return}\n"
+                    + "    var end=Math.min(f.size,start+CHUNK)-1;\n"
+                    + "    var x=new XMLHttpRequest();\n"
+                    + "    curXhr=x;\n"
+                    + "    var u='/_upload/chunk?f='+encodeURIComponent(path)+'&start='+start+'&size='+f.size;\n"
+                    + "    x.open('POST',u,true);\n"
+                    + "    var part=new Blob([f.slice(start,end+1)],{type:'text/plain'});\n"
+                    + "    x.upload.onprogress=function(ev){\n"
+                    + "      if(cancelled||paused||!ev.lengthComputable)return;\n"
+                    + "      var d=start+ev.loaded,p=d*100/f.size;\n"
+                    + "      if(bar)bar.style.width=p+'%';\n"
+                    + "      if(hint)hint.textContent='上传 '+f.name+' '+p.toFixed(0)+'%  '+fb(d)+' / '+fb(f.size);\n"
+                    + "    };\n"
+                    + "    x.onload=function(){\n"
+                    + "      curXhr=null;\n"
+                    + "      if(cancelled||paused)return;\n"
+                    + "      if(x.status===201){retries=0;fi++;nextFile();return}\n"
+                    + "      var r=x.getResponseHeader('Range'),m=r&&r.match(/bytes=0-(\\d+)/);\n"
+                    + "      if(x.status===200||x.status===409){\n"
+                    + "        var nx=m?(parseInt(m[1],10)+1):(x.status===409?0:start+CHUNK);\n"
+                    + "        if(x.status===200&&(!m||nx<=start))nx=start+CHUNK;\n"
+                    + "        retries=0;putRange(f,path,nx);return\n"
+                    + "      }\n"
+                    + "      if(x.status===0||x.status>=500){onFail(f,path,'块HTTP'+x.status+'@'+start);return}\n"
+                    + "      fail('上传失败（HTTP '+x.status+'）')\n"
+                    + "    };\n"
+                    + "    x.onerror=function(){\n"
+                    + "      curXhr=null;\n"
+                    + "      if(cancelled||paused)return;\n"
+                    + "      onFail(f,path,'块网络错误 rs='+x.readyState+' st='+x.status+'@'+start)\n"
+                    + "    };\n"
+                    + "    x.timeout=30000;\n"
+                    + "    x.ontimeout=function(){curXhr=null;if(cancelled||paused)return;onFail(f,path,'块超时@'+start)};\n"
+                    + "    x.send(part);\n"
+                    + "  }\n"
+                    + "  nextFile();\n"
                     + "}\n"
                     + "form.onsubmit=function(e){e.preventDefault();submit()};\n"
                     + "})();\n";
@@ -12450,6 +12715,10 @@ public class HttpServer {
         private final java.io.FileOutputStream fos;
         FileOutputStreamSafe(File f) throws IOException {
             this.fos = new java.io.FileOutputStream(f);
+        }
+        /** append=true 时从文件末尾续写（断点续传用），false 时覆盖 */
+        FileOutputStreamSafe(File f, boolean append) throws IOException {
+            this.fos = new java.io.FileOutputStream(f, append);
         }
         @Override public void write(int b) throws IOException { fos.write(b); }
         @Override public void write(byte[] b, int off, int len) throws IOException { fos.write(b, off, len); }
