@@ -269,8 +269,9 @@ public final class Session {
         return "";
     }
 
-    /** 手写 URL 编码：安卓上 URLEncoder 会把空格编成 +，而本站服务端有一堆 +
-     *  兼容补丁，走 %20 更干净（HttpServer.java 里 readForm 专门修过 \\+） */
+    /** 手写 URL 编码：安卓上 URLEncoder 会把空格编成 +，我们统一走 %20。
+     *  （服务端 readForm 现在按标准把 + 解成空格，这里坚持 %20 是为了让
+     *  路径里的真加号也安全 —— URLEncoder 编不出真加号。） */
     static String encode(Map<String, String> form) {
         StringBuilder sb = new StringBuilder();
         for (Map.Entry<String, String> e : form.entrySet()) {

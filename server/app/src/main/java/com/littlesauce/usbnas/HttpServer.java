@@ -1049,17 +1049,23 @@ public class HttpServer {
     /**
      * 表单值解码。
      *
-     * URLDecoder.decode 是给 application/x-www-form-urlencoded 用的，它会把
-     * 裸加号当成空格 —— 这恰好是文件名里的加号（a+b.txt 变成 "a b.txt"），
-     * 于是「勾选删除」报「找不到选中的项目」，而直接点单个文件又没事。
-     * 这里先把加号换成 %2B 再解，加号就永远是加号。
+     * 以前这里把裸加号换成 %2B 再解，理由是「文件名里的加号不该被当成空格」。
+     * 但网页端的删除 / 改名 / 移动 / 移动目标都是把路径塞进隐藏 input 再
+     * form.submit()，浏览器按 application/x-www-form-urlencoded 规则把空格
+     * 编成裸加号 —— 于是 "Beyond - 不再犹豫.lrc" 到这一层变成
+     * "Beyond+-+不再犹豫.lrc"，resolve 找不到，页面报「找不到这个文件」，
+     * 而列表里明明能看见它（列表链行走 encode()，空格是 %20）。
+     *
+     * 正确做法是把加号按标准解成空格，真加号由客户端编成 %2B。
+     * 万一还有别的调用方用 URLEncoder 编了真加号，resolve() 里那趟
+     * 「先按字面加号找」的兜底会救回来。
      */
     private static String formDecode(String s) {
         if (s == null || s.isEmpty()) return s;
         try {
-            return URLDecoder.decode(s.replace("+", "%2B"), "UTF-8");
+            return URLDecoder.decode(s, "UTF-8");
         } catch (UnsupportedEncodingException e) {
-            return s.replace("+", "%2B");
+            return s;
         } catch (IllegalArgumentException e) {
             return s;
         }
@@ -1558,6 +1564,22 @@ public class HttpServer {
         } catch (IllegalArgumentException e) {
             decoded = urlPath;
         }
+        File hit = resolveDecoded(decoded);
+        if (hit != null) return hit;
+        // 兜底：客户端用 URLEncoder（而不是 encodeURIComponent）编码时，
+        // 空格会变成裸加号。上面为了不让文件名里的真加号被吃掉，把加号原样
+        // 保留了，于是 "Beyond - 不再犹豫.lrc" 会变成 "Beyond+-+不再犹豫.lrc"，
+        // resolve 必然找不到 —— 页面能列出来（列表走 encode()，空格是 %20），
+        // 一点操作就报「找不到这个文件」。这里再按「加号=空格」解一次。
+        if (decoded.indexOf('+') >= 0) {
+            hit = resolveDecoded(decoded.replace('+', ' '));
+            if (hit != null) return hit;
+        }
+        return null;
+    }
+
+    /** resolve() 的实际查找：decoded 已经是最终路径字符串。 */
+    private File resolveDecoded(String decoded) {
         // 归一化：干掉 // 和结尾 /
         decoded = decoded.replaceAll("/{2,}", "/");
         while (decoded.length() > 1 && decoded.endsWith("/")) {
@@ -5325,6 +5347,18 @@ public class HttpServer {
                 bytesIn.addAndGet(r);
                 left -= r;
             }
+        } catch (IOException e) {
+            // 写盘失败必须回一句人话，不能把异常抛到 handle() 里被吞成断连。
+            // 典型现场：NTFS 卷上某目录的 MFT 索引块损坏，ntfs-3g 报
+            // "Failed to find place for new entry: I/O error" / "Corrupt index
+            // block signature"，此时 FileOutputStream 构造或 write 直接抛 EIO。
+            // 以前这里异常冒到最外层，socket 被直接关掉，XHR 只看到 status=0，
+            // 网页显示「块网络错误」——把磁盘故障误报成网络问题。
+            String why = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            log("写入失败 " + target.getAbsolutePath() + " -> " + why);
+            sendError(out, 500, "写入磁盘失败：" + why
+                    + "（目标目录可能在文件系统层损坏，换个目录或修复卷后再试）");
+            return;
         }
         if (len >= 0 && written != len) {
             sendError(out, 500, "写入不完整: " + written + "/" + len);
@@ -6848,6 +6882,20 @@ public class HttpServer {
         try { decoded = URLDecoder.decode(urlPath.replace("+", "%2B"), "UTF-8"); }
         catch (UnsupportedEncodingException e) { decoded = urlPath.replace("+", "%2B"); }
         catch (IllegalArgumentException e) { decoded = urlPath; }
+        File hit = absoluteUnderRoot(decoded);
+        if (hit != null) return hit;
+        // 与 resolve() 同款兜底：URLEncoder 出来的裸加号其实是空格。
+        // 写路径上更要注意 —— 不兜底就会在盘上造出一个名字里真带加号的
+        // 幽灵文件，而用户看到的还是原来那个文件名。
+        if (decoded.indexOf('+') >= 0) {
+            hit = absoluteUnderRoot(decoded.replace('+', ' '));
+            if (hit != null) return hit;
+        }
+        return null;
+    }
+
+    /** 把已是最终路径的字符串认到某个 root 下（写路径用，不要求文件已存在）。 */
+    private File absoluteUnderRoot(String decoded) {
         decoded = decoded.replaceAll("/{2,}", "/");
         // 和 resolve() 同一套规则：写成绝对路径时先按绝对路径认，
         // 否则 /mnt/media_rw/XXX 会被拼到 /storage/emulated/0 下面写成
@@ -10852,7 +10900,15 @@ public class HttpServer {
                     + "        if(x.status===200&&(!m||nx<=start))nx=start+CHUNK;\n"
                     + "        retries=0;putRange(f,path,nx);return\n"
                     + "      }\n"
-                    + "      if(x.status===0||x.status>=500){onFail(f,path,'块HTTP'+x.status+'@'+start);return}\n"
+                    + "      if(x.status===0||x.status>=500){\n"
+                    + "        var msg='块HTTP'+x.status+'@'+start;\n"
+                    + "        try{var j=JSON.parse(x.responseText);if(j&&j.error)msg=j.error}catch(e){\n"
+                    + "          var m2=/<p>([^<]{4,200})<\\/p>/.exec(x.responseText||'');if(m2)msg=m2[1];\n"
+                    + "        }\n"
+                    + "        // 服务端已明确说是磁盘写入失败：重试没有意义，直接停在这里告诉用户\n"
+                    + "        if(msg.indexOf('写入磁盘失败')>=0||msg.indexOf('磁盘')>=0){fail(msg);return}\n"
+                    + "        onFail(f,path,msg);return\n"
+                    + "      }\n"
                     + "      fail('上传失败（HTTP '+x.status+'）')\n"
                     + "    };\n"
                     + "    x.onerror=function(){\n"
