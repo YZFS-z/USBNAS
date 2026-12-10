@@ -6,6 +6,7 @@ import com.littlesauce.usbnaslink.Scanner;
 import com.littlesauce.usbnaslink.ServiceInfo;
 import com.littlesauce.usbnaslink.Session;
 import com.littlesauce.usbnaslink.Store;
+import com.littlesauce.usbnaslink.ThemeLib;
 import com.littlesauce.usbnaslink.Track;
 import com.littlesauce.usbnaslink.Video;
 import com.littlesauce.usbnaslink.VideoLib;
@@ -388,15 +389,29 @@ public final class Main {
      * 遍历改色等于把 buildUi 抄一遍。重建一次主窗口（保留选择、连接、日志）
      * 是这里最不容易出错的做法 —— 网页端 `recreate()` 也是同一个取舍。
      *
-     * <p>主题**不上报服务端**：桌面端只是为了自己看得舒服，不该因为你在这台电脑上
-     * 点了夜间就把手机和网页一起改掉。真源仍然是服务端 {@code /_theme}，
-     * 桌面端只跟随本地偏好。
+     * <p>主题的**真源是服务端** {@code /_theme}：三端（网页 / 手机 / 桌面）共用这一个值，
+     * 点一下同时写服务端，另一台设备下次进来就跟着变。本地 {@link ThemePrefs} 只当
+     * 缓存 —— 连不上服务端时用它，不让界面因为一个配色点不动。
      */
     private void toggleTheme() {
-        boolean next = !Theme.isDay();
-        Theme.setDay(next);
-        ThemePrefs.setDay(next);
-        themeBtn.setText(next ? "☾ 夜间" : "☀ 日间");
+        applyTheme(!Theme.isDay(), true);
+    }
+
+    /**
+     * 切到指定配色并重建窗口。
+     *
+     * @param pushServer 是否把新配色写回服务端（用户点按钮时为 true；
+     *                   跟随服务端同步时为 false，避免回环）
+     */
+    private void applyTheme(boolean dayMode, boolean pushServer) {
+        if (dayMode == Theme.isDay()) {
+            themeBtn.setText(dayMode ? "☾ 夜间" : "☀ 日间");
+            return;
+        }
+        Theme.setDay(dayMode);
+        ThemePrefs.setDay(dayMode);
+        themeBtn.setText(dayMode ? "☾ 夜间" : "☀ 日间");
+        if (pushServer) pushThemeToServer(dayMode ? ThemeLib.LIGHT : ThemeLib.DARK);
 
         // 先就地重涂一遍：即使重建有意外，窗口也不会留一半旧色
         Theme.applyTo(frame.getContentPane());
@@ -433,14 +448,86 @@ public final class Main {
         }
         if (connBase != null && !connBase.isEmpty()) fresh.connectMedia(connBase);
         if (connSid != null) fresh.connSid = connSid;
+        // 重建会 new 一个新实例，把「刚推过配色」的时刻带过去，
+        // 否则新实例在 connectMedia 里立刻向服务端核对，会读到还没落盘的新值再翻回来。
+        fresh.lastThemePushAt = lastThemePushAt;
+        fresh.lastThemeSyncBase = lastThemeSyncBase;
         fresh.frame.setVisible(vis);
 
         frame.dispose();
         frameRef = fresh;
     }
 
+    /**
+     * 把当前配色写回服务端，让三端保持一致。
+     *
+     * <p>失败不弹窗：服务端可能是旧版本、可能没登录、可能网络断。配色这件事
+     * 写不进去最多是「这台电脑跟别处不一样」，不该打断用户操作。
+     */
+    private void pushThemeToServer(String mode) {
+        final String base = connBase;
+        if (base == null || base.isEmpty()) return;
+        final String sid = connSid;
+        lastThemePushAt = System.currentTimeMillis();
+        Thread t = new Thread(() -> {
+            String err = ThemeLib.save(base, Session.cookieHeader(sid), mode, 6000);
+            SwingUtilities.invokeLater(() -> {
+                if (err == null) {
+                    appendLog("配色已同步到服务端：" + ThemeLib.name(mode));
+                } else {
+                    appendLog("配色没能写到服务端（" + err + "），本次仅本机生效");
+                }
+            });
+        }, "usbnas-theme-push");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /**
+     * 从服务端读配色，与本地不同就切过去。
+     *
+     * <p>这是「首页显示风格与主题不匹配」的根治点：三端真源在服务端 {@code /_theme}，
+     * 桌面端以前只读本地 {@code theme.properties}，用户把网页改成夜间之后，桌面
+     * 还是上次存的日间 —— 同一台 NAS 两台设备两种颜色。现在连上就对齐一次。
+     */
+    void syncThemeFromServer(String baseUrl) {
+        if (baseUrl == null || baseUrl.isEmpty()) return;
+        // 刚在本地切过配色：服务端那次写入还在路上，这时候去读会读到旧值，
+        // 一读一写互相打架，界面会来回跳。给它 8 秒安静期。
+        long since = System.currentTimeMillis() - lastThemePushAt;
+        if (since >= 0 && since < 8000) {
+            appendLog("刚切换过配色，" + ((8000 - since) / 1000 + 1) + " 秒后再跟服务端核对");
+            return;
+        }
+        final String sid = connSid;
+        Thread t = new Thread(() -> {
+            ThemeLib.State st = ThemeLib.fetch(baseUrl, Session.cookieHeader(sid), 6000);
+            if (!st.ok) {
+                SwingUtilities.invokeLater(() -> appendLog("没读到服务端配色（" + st.error + "），沿用本机设置"));
+                return;
+            }
+            final boolean day = !ThemeLib.DARK.equals(st.mode);
+            SwingUtilities.invokeLater(() -> {
+                if (day == Theme.isDay()) {
+                    appendLog("服务端配色 = " + ThemeLib.name(st.mode) + "，与本机一致");
+                    return;
+                }
+                appendLog("服务端配色 = " + ThemeLib.name(st.mode) + "，切换到该配色");
+                applyTheme(day, false);
+            });
+        }, "usbnas-theme-sync");
+        t.setDaemon(true);
+        t.start();
+    }
+
     /** 重建后主窗口换了实例，静态引用指向新的那个（主题再点还得找得到） */
     private static volatile Main frameRef;
+
+    /** 上次把配色写进服务端的时刻，用来压住「写→读」回环 */
+    private volatile long lastThemePushAt = 0L;
+
+    /** 上次向哪台服务对齐过配色，同地址不重复对齐 */
+    private volatile String lastThemeSyncBase = "";
 
     private void showPlaceholder() {        preview.setText("<html><body style='font-family:" + Theme.FONT_STACK + ";"
                 + "background:" + Theme.hex(Theme.BG_DEEP) + ";color:" + Theme.hex(Theme.FG_SUB) + ";padding:28px'>"
@@ -466,6 +553,7 @@ public final class Main {
         if (player != null) player.setTarget(base, connSid);
         if (adminPanel != null) adminPanel.setTarget(base, connSid);
         setStatus("媒体库已连接 " + base);
+        syncThemeFromServer(base);
     }
 
     private PlayerWindow ensurePlayer() {
@@ -597,6 +685,13 @@ public final class Main {
         if (s == null) {
             showPlaceholder();
             return;
+        }
+        // 扫到哪台就跟哪台的配色对齐一次（/_theme 匿名可读，不需要登录）。
+        // 同一个地址只对齐一次，避免切来切去时反复重建窗口。
+        String bu = s.info.baseUrl;
+        if (!bu.equals(lastThemeSyncBase)) {
+            lastThemeSyncBase = bu;
+            syncThemeFromServer(bu);
         }
         // 用轻量 HTML 卡片预览，而不是真的渲染整站：
         // 站内页面依赖 cookie + 大量内联 SVG，渲染进来反而看不清，交给浏览器。
