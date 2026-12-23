@@ -52,6 +52,12 @@ public final class Scanner {
         public boolean probeDiscovered = true;
         /** 是否只接受指纹确认的 USBNAS；false 则开放 8080 的主机也列出来 */
         public boolean strict = true;
+        /**
+         * 是否在扫完所有网段后再探一次本机 127.0.0.1。
+         * 同一台手机上同时跑着服务端时，热点一关热点网卡 IP 就不可达，
+         * 只有回环地址还通，所以本机有服务就优先用 127.0.0.1。
+         */
+        public boolean probeLocal = false;
         /** 额外候选（历史地址），格式 ip 或 ip:port，会绕过网段推导直接试一次 */
         public java.util.List<String> extraTargets = new java.util.ArrayList<>();
     }
@@ -124,6 +130,20 @@ public final class Scanner {
             report(p, "PROBE", 0, openHosts.size(), "核对 USBNAS 指纹…");
             probeAll(openHosts, p, found);
             report(p, "PROBE", openHosts.size(), openHosts.size(), "确认 " + found.size() + " 个服务");
+        }
+
+        // ---------- 4) 最后再探一次本机回环 ----------
+        // 所有网段都扫完后才试 127.0.0.1：同一台手机上同时跑着服务端时，
+        // 热点关闭后热点网卡 IP 不可达，只有回环地址还能连上。
+        // 放在最后是为了不打乱“先扫局域网”的顺序和耗时预期。
+        if (opt.probeLocal && !cancel.get() && !found.containsKey("127.0.0.1:" + opt.port)) {
+            report(p, "PORT", 1, 1, "检查本机回环 127.0.0.1:" + opt.port);
+            ServiceInfo local = Probe.classify("127.0.0.1", opt.port);
+            if (local != null) {
+                local.source = "LOCAL";
+                merge(found, local);
+                if (p != null) p.onFound(local);
+            }
         }
 
         report(p, "DONE", 1, 1, "扫描结束，共 " + found.size() + " 个");

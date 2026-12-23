@@ -222,6 +222,7 @@ class ScanActivity : AppCompatActivity() {
                 maxSubnets = 2
                 discoveryMs = 1100
                 threads = 64   // 手机别开太大，96 条线程在小内存机上会抖
+                probeLocal = true // 全场扫完后再探 127.0.0.1：同机跑服务端时热点关了也能连
             }
             scanner = Scanner(opt)
             scanner!!.scanDebug = java.util.function.Consumer { m ->
@@ -241,7 +242,8 @@ class ScanActivity : AppCompatActivity() {
                     runOnUiThread {
                         adapter.add(si)
                         empty.visibility = View.GONE
-                        maybeAutoOpen()
+                        // 不在这里自动进：要等「扫完所有网段 + 最后扫 127.0.0.1」都结束，
+                        // 才能在存在本机回环服务时优先连 127.0.0.1，而不是先弹进局域网 IP。
                     }
                     return true
                 }
@@ -287,6 +289,15 @@ class ScanActivity : AppCompatActivity() {
     private fun maybeAutoOpen() {
         if (autoOpened) return
         val all = adapter.all()
+        if (all.isEmpty()) return
+        // 同一台手机上跑着服务端（扫到 127.0.0.1）时优先连本机：
+        // 热点可能被系统自动关掉，热点上的 IP 随之失效，回环地址不受影响。
+        val local = all.firstOrNull { it.ip == "127.0.0.1" }
+        if (local != null) {
+            autoOpened = true
+            connectTo(local)
+            return
+        }
         if (all.size != 1) return
         val only = all[0]
         val last = prefs.lastUrl
