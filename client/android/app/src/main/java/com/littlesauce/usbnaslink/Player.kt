@@ -57,6 +57,22 @@ class Player(private val ctx: Context) {
         fun onLrcLoaded(parsed: List<List<Any>>) {
             // 默认空实现：老调用方（只有播放页）不用改
         }
+
+        /**
+         * 歌曲放不出来，且播放器已经决定不再自动往下跳。
+         *
+         * 以前 onError 一律跳到下一首，网络断了（手机掉出 NAS 热点）时会
+         * 14 首轮着跳、界面标题一直换、却一首也放不出来，看起来像「抽风」。
+         * 现在先探一下是一般的解码失败，还是网络/登录问题：
+         * 后两类直接停住并在这里报给界面，不再乱跳。
+         *
+         * @param kind [ERR_NETWORK] / [ERR_AUTH] / [ERR_MISSING] / [ERR_FORMAT] / [ERR_ALL]
+         * @param track 出错的那首歌（可能为 null）
+         * @param detail 给日志看的细节（HTTP 状态码 / 异常名）
+         */
+        fun onPlayError(kind: Int, track: Track?, detail: String) {
+            // 默认空实现：老调用方不用改
+        }
     }
 
     val playlist = Music.Playlist()
@@ -66,6 +82,13 @@ class Player(private val ctx: Context) {
     private var mp: MediaPlayer? = null
     private var baseUrl = ""
     private var sid: String? = null
+    /** 连续「解码/文件缺失」失败了几首；成功起播或用户手动切歌时清零 */
+    private var consecutiveErrors = 0
+    /**
+     * 每次 playCurrent 自增，当作「这一轮尝试」的编号。
+     * 异步探测（IO 线程）回来时编号对不上，说明用户已经切过歌，结果直接丢弃。
+     */
+    private var playToken = 0
     private var lrc: List<List<Any>> = emptyList()   // [timeMs:Long, text:String]
     private var lastLyricIdx = -2
 
@@ -162,6 +185,7 @@ class Player(private val ctx: Context) {
         playlist.setTracks(album)
         val i = if (start == null) -1 else playlist.indexOf(start)
         if (i >= 0) playlist.select(i)
+        consecutiveErrors = 0
         playCurrent()
     }
 
@@ -175,10 +199,12 @@ class Player(private val ctx: Context) {
     }
 
     fun next() {
+        consecutiveErrors = 0
         if (playlist.next() != null) playCurrent()
     }
 
     fun prev() {
+        consecutiveErrors = 0
         if (playlist.prev() != null) playCurrent()
     }
 
@@ -239,6 +265,7 @@ class Player(private val ctx: Context) {
         val t = playlist.current() ?: return
         stopMp()
         if (baseUrl.isEmpty()) return
+        val token = ++playToken
         listener?.onTrack(t, playlist.index)
         listener?.onState(false)
         listener?.onLyric(null)
@@ -272,6 +299,12 @@ class Player(private val ctx: Context) {
                 p.setDataSource(url)
             }
             p.setOnPreparedListener {
+                if (token != playToken) {
+                    // 用户已经切走了，这首的准备结果作废
+                    try { it.release() } catch (ignored: Throwable) {}
+                    return@setOnPreparedListener
+                }
+                consecutiveErrors = 0
                 it.start()
                 listener?.onState(true)
                 ui.removeCallbacks(tick)
@@ -291,18 +324,76 @@ class Player(private val ctx: Context) {
             }
             p.setOnErrorListener { _, _, _ ->
                 listener?.onState(false)
-                // 解不了的格式（ape/wma 之类）不在这里死磕：直接跳下一首，
-                // 用户至少不会卡在一首放不出来的歌上
-                if (playlist.next() != null) playCurrent() else listener?.onEnded()
+                handlePlayError(token, t, url)
                 true
             }
             p.prepareAsync()
         } catch (e: Throwable) {
             stopMp()
             listener?.onState(false)
+            ui.post { handlePlayError(token, t, url) }
         }
 
         loadLyric(t)
+    }
+
+    /**
+     * 放不出来的时候先分清「是这台机器解不了/文件没了，还是根本连不上」。
+     *
+     * 以前不管什么错误都直接 playlist.next()，手机掉出 NAS 热点时 14 首
+     * 会一轮一轮往下跳（每首卡 30 秒等 native 重试），标题一直换、一首不放。
+     * 现在在 IO 线程用同一张 Cookie 探一次音频 URL：
+     * - 探不通（异常/000）→ 网络问题，停住，报 [ERR_NETWORK]；
+     * - 401/403 → 会话失效，报 [ERR_AUTH]；
+     * - 404/410 → 文件不在了，报 [ERR_MISSING]，继续跳但记连错次数；
+     * - 200/206 → 网络和登录都没问题，那就是解码格式问题，跳下一首；
+     * 连续失败 [MAX_CONSECUTIVE_ERRORS] 首就停住报 [ERR_ALL]，避免无限循环。
+     */
+    private fun handlePlayError(token: Int, t: Track, url: String) {
+        if (token != playToken) return
+        val cookie = sid
+        io.execute {
+            var code = 0
+            var err: String? = null
+            try {
+                val c = Music.openPublic(url, cookie, 2500)
+                try {
+                    code = c.responseCode
+                } finally {
+                    c.disconnect()
+                }
+            } catch (e: Throwable) {
+                err = e.javaClass.simpleName
+            }
+            ui.post {
+                if (token != playToken) return@post
+                consecutiveErrors++
+                val kind = when {
+                    err != null || code == 0 -> ERR_NETWORK
+                    code == 401 || code == 403 -> ERR_AUTH
+                    code == 404 || code == 410 -> ERR_MISSING
+                    code in 200..299 -> ERR_FORMAT
+                    else -> ERR_MISSING
+                }
+                android.util.Log.w(
+                    "USBNASLink",
+                    "play error kind=$kind code=$code err=$err track=${t.path} consecutive=$consecutiveErrors"
+                )
+                // 网络/登录问题跳下一首也不会好，直接停住让用户知道
+                if (kind == ERR_NETWORK || kind == ERR_AUTH) {
+                    stopMp()
+                    listener?.onPlayError(kind, t, "code=$code err=$err")
+                    return@post
+                }
+                if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+                    stopMp()
+                    listener?.onPlayError(ERR_ALL, t, "code=$code err=$err consecutive=$consecutiveErrors")
+                    return@post
+                }
+                listener?.onPlayError(kind, t, "code=$code err=$err")
+                if (playlist.next() != null) playCurrent() else listener?.onEnded()
+            }
+        }
     }
 
     private fun loadLyric(t: Track) {
@@ -358,6 +449,16 @@ class Player(private val ctx: Context) {
     companion object {
         /** 歌词位移上限 10s，和桌面端 LrcView.OFFSET_LIMIT 一致 */
         const val LYRIC_OFFSET_LIMIT = 10_000L
+
+        /** 放不出来时的原因分类（onPlayError 的 kind 参数） */
+        const val ERR_NETWORK = 0   // 连不上服务端：网络断开 / 手机掉出热点
+        const val ERR_AUTH = 1      // 会话失效（401/403）
+        const val ERR_MISSING = 2   // 文件不在了（404/410）
+        const val ERR_FORMAT = 3    // 网络正常、文件在，但解码器解不了
+        const val ERR_ALL = 4       // 连续多首都失败，已经停住
+
+        /** 连续多少首解不了就停下，不再无限往后跳 */
+        const val MAX_CONSECUTIVE_ERRORS = 3
 
         /** LRC → (毫秒, 文本) 列表；与桌面端 LyricWindow.parse 同一套规则 */
         fun parseLrc(raw: String?): List<List<Any>> {

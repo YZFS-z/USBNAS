@@ -250,6 +250,11 @@
     <string name="play_lyric_offset">Offset %1$s</string>
     <string name="play_lyric_plus">+0.5s</string>
     <string name="play_lyric_cancel">Cancel</string>
+    <string name="play_err_network">Can\'t reach the server (no network). Auto-advance stopped — check that the phone and NAS are on the same Wi-Fi, then retry</string>
+    <string name="play_err_auth">Session expired. Sign in again on the web page, then retry playback</string>
+    <string name="play_err_missing">File not found: %1$s, skipped</string>
+    <string name="play_err_format">Can\'t decode this format: %1$s, skipped</string>
+    <string name="play_err_all">Several tracks in a row failed to play. Playback stopped — check your connection and retry</string>
 
     <!-- ===== Theme button ===== -->
     <string name="theme_switched">Switched to %1$s (synced to all devices)</string>

@@ -760,6 +760,37 @@ class PlayerActivity : AppCompatActivity(), Player.Listener {
     }
 
     /**
+     * 播放器报告「放不出来，而且已经停了（或正在跳过）」。
+     *
+     * 网络断开/登录失效时 Player 不再自动跳下一首，界面必须跟着回到未播放态，
+     * 否则唱片还在转、按钮还显示暂停，用户完全看不出发生了什么。
+     */
+    override fun onPlayError(kind: Int, track: Track?, detail: String) {
+        android.util.Log.w("USBNASLink", "onPlayError kind=$kind detail=$detail")
+        if (kind == Player.ERR_MISSING || kind == Player.ERR_FORMAT) {
+            // 这两类只是单曲问题，Player 会自己跳下一首；除非它到达连续上限
+            // （ERR_ALL 会另行回调），否则只提示一句即可
+            toast(
+                getString(
+                    if (kind == Player.ERR_MISSING) R.string.play_err_missing else R.string.play_err_format,
+                    track?.name ?: ""
+                )
+            )
+            return
+        }
+        playBtn.text = GLYPH_PLAY
+        playBtn.contentDescription = getString(R.string.play_play)
+        disc.setSpinning(false)
+        val msg = when (kind) {
+            Player.ERR_NETWORK -> getString(R.string.play_err_network)
+            Player.ERR_AUTH -> getString(R.string.play_err_auth)
+            Player.ERR_ALL -> getString(R.string.play_err_all)
+            else -> getString(R.string.play_err_network)
+        }
+        toast(msg)
+    }
+
+    /**
      * 一首歌自然播完自动切下一首，也走和手动点「下一首」一样的甩盘动画。
      * Player 在 completion 里把真正的切换动作包成 advance 交过来；这里先让
      * 唱片滑出去，到位了才执行 advance（换曲、onTrack 刷新）。

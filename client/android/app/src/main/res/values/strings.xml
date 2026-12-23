@@ -269,6 +269,11 @@
     <string name="play_lyric_earlier">歌词提前 −0.5s</string>
     <string name="play_lyric_later">歌词延后 +0.5s</string>
     <string name="play_lyric_offset_reset">归零</string>
+    <string name="play_err_network">连不上服务端（网络不可用），已停止自动切歌。请确认手机和 NAS 在同一 Wi-Fi 后重试</string>
+    <string name="play_err_auth">登录已过期，请回网页端重新登录后再播放</string>
+    <string name="play_err_missing">找不到文件：%1$s，已跳过</string>
+    <string name="play_err_format">解不了这个格式：%1$s，已跳过</string>
+    <string name="play_err_all">连续几首都放不出来，已停止播放，请检查网络后重试</string>
 
     <!-- ===== 主题按钮 ===== -->
     <string name="theme_switched">已切到%1$s（三端同步）</string>
